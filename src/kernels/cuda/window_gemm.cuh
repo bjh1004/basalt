@@ -162,7 +162,8 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
     // TM: the tensor copies' 128-byte swizzle needs stages on 1024-byte boundaries (the allowance has room for the shift)
     uint8_t* const smem = TM ? (uint8_t*) (((uintptr_t) smem_raw + 1023) & ~(uintptr_t) 1023) : smem_raw;
     __shared__ int last;
-    __shared__ float xchg[NM == 2 ? RS * kRows : 1];   // SwiGLU: the up rows for the gate warps
+    constexpr int kXchgStride = NT * CS * 8 + 1;   // specialized cols + odd stride eliminates 32-way bank conflicts
+    __shared__ float xchg[NM == 2 ? RS * kXchgStride : 1];   // SwiGLU: the up rows for the gate warps
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, c = lane & 3;
     // an item of the grid is (row tile, K slice, row group), the group fastest: the blocks that run together read the
     // same weights, so a call of several groups reads each weight tile once from memory
@@ -474,7 +475,7 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
                         for (int j = 0; j < 4; ++j) {
                             const int col = ct0 + t * 8 + 2 * c + (j & 1);
                             const int rl = (rw * MW + mt) * 16 + g + 8 * (j >> 1);
-                            if (col < T) xchg[rl * kRows + col] = acc[mt][t][j] * su;
+                            if (col < T) xchg[rl * kXchgStride + col] = acc[mt][t][j] * su;
                         }
             __syncthreads();
             if (wm == 0)
@@ -487,7 +488,7 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
                             const int col = ct0 + t * 8 + 2 * c + (j & 1);
                             const int rl = (rw * MW + mt) * 16 + g + 8 * (j >> 1);
                             if (col >= T || row0 + rl >= rows) continue;
-                            const float gv = acc[mt][t][j] * sg, uv = xchg[rl * kRows + col];
+                            const float gv = acc[mt][t][j] * sg, uv = xchg[rl * kXchgStride + col];
                             const float hv = gv / (1.0f + expf(-gv)) * uv;
                             const int64_t cg = c0 + col;
                             if (a.y[0]) a.y[0][cg * a.ld_y[0] + row0 + rl] = hv;

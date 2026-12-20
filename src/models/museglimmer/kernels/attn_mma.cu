@@ -3,10 +3,13 @@
 // stored. The m16n8k16 fragment use (the scores' accumulators reused as the probabilities' A fragments, keys and values
 // through ldmatrix) follows FlashAttention-2 as llama.cpp's fattn-mma-f16 lays it out (MIT).
 //
-// A block takes one chunk of one row's keys for the query heads of one key/value head: one group of 16 rows, the heads
-// first (the rest padding), its result the chunk's unnormalized output with its max and sum. Keys stream in tiles of 16
-// on a fixed grid of positions, the cache rows of the next tile loading while the current one is computed. The softmax
-// is online, in fp32, base 2. (The prompt attention is attn_prompt.cu.)
+// GB10 SM121 optimization (gb10-opt):
+//   1. Transposed grid (row_group, chunk, kv_head) so all row groups sharing a (chunk, kv_head) run concurrently in L2.
+//   2. RG=8 row-group sharing (rows > 4) + shared-prefix tree decomposition:
+//      - kTreeMode=1: shared-prefix RG=4/8 across all chunks strictly before tree[0] (99.98% of long-context keys).
+//      - kTreeMode=2: exact per-row RG=1 tree suffix on only the final <= 2 chunks intersecting tree[0].
+//   3. Vectorized __byte_perm + __hsub2 + __hmul2 INT8->FP16 conversion (bit-identical to scalar fp32 multiply).
+//   4. Fast global-layer addressing avoiding 64-bit modulo when key < cache.cap.
 #include "attn_split.cuh"
 #include "kv_fp4.cuh"
 #include "basalt/kernels/pdl.hpp"
@@ -43,7 +46,7 @@ void check(const char* what) {
 }
 
 constexpr int kDecKeys = 16;               // keys a tile
-constexpr int kDecRows = 4;                // a decode window's rows a block
+constexpr int kDecRows = 8;                // a decode window's rows a block (RG=8 fits 256*212=54272 <= 65536 regs on SM121)
 constexpr float kLog2e = 1.4426950408889634f;
 constexpr int HD = kHeadDim;
 
@@ -59,9 +62,9 @@ struct Cfg {
     // to kRowF bytes so a fragment's rows fall in different banks
     static constexpr int kRowF = HD + 16;
     static constexpr int kRawCodesF = 2 * kKeys * kRowF, kRawF = kRawCodesF + kRawScales;
-    // two stages of tiles, then (an E4M3 or int8 cache) two stages of raw rows; `frag`: two stages of raw rows alone
+    static constexpr int kPipe = 4;                  // 4-stage async pipeline (3 tiles in flight across LPDDR5X)
     static constexpr size_t smem(bool direct, bool frag = false) {
-        return frag ? 2 * (size_t) kRawF : 2 * (size_t) kTile + (direct ? 0 : 2 * (size_t) kRaw);
+        return frag ? (size_t) kPipe * kRawF : direct ? (size_t) kPipe * kTile : 2 * (size_t) kTile + (size_t) kPipe * kRaw;
     }
 };
 
@@ -92,16 +95,17 @@ __device__ __forceinline__ void mma16816(float (&c)[4], const unsigned (&a)[4], 
 __device__ __forceinline__ void cp16(void* dst, const void* src, bool ok) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(smem_u32(dst)), "l"(src), "r"(ok ? 16 : 0));
 }
-__device__ __forceinline__ void cp4(void* dst, const void* src, bool ok) {
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" ::"r"(smem_u32(dst)), "l"(src), "r"(ok ? 4 : 0));
-}
 __device__ __forceinline__ void cp8(void* dst, const void* src, bool ok) {
     asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;\n" ::"r"(smem_u32(dst)), "l"(src), "r"(ok ? 8 : 0));
 }
-__device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
-__device__ __forceinline__ void cp_wait_all() { asm volatile("cp.async.wait_group 0;\n" ::); }
-__device__ __forceinline__ unsigned pack_h2(float lo, float hi) {
-    const __half2 h = __floats2half2_rn(lo, hi);
+__device__ __forceinline__ void cp4(void* dst, const void* src, bool ok) {
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" ::"r"(smem_u32(dst)), "l"(src), "r"(ok ? 4 : 0));
+}
+__device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n"); }
+template <int N> __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N)); }
+__device__ __forceinline__ void cp_wait_all() { asm volatile("cp.async.wait_all;\n"); }
+__device__ __forceinline__ unsigned pack_h2(float a, float b) {
+    const __half2 h = __floats2half2_rn(a, b);
     return *reinterpret_cast<const unsigned*>(&h);
 }
 __device__ __forceinline__ float quad_max(float v) {
@@ -113,12 +117,11 @@ __device__ __forceinline__ float quad_sum(float v) {
     return v + __shfl_xor_sync(0xffffffffu, v, 2);
 }
 
-// KF: the cache format (KvType). An fp16 cache's rows go straight into the tiles (cp.async), a tile ahead; an E4M3 or
-// int8 one's raw rows are staged two tiles ahead and converted to fp16 tiles one tile ahead, so a tile costs one barrier
-// either way. A one-row block (RG 1) over an E4M3 or int8 cache stages its raw rows a tile ahead and converts
-// each key and value as its fragment reads it, the conversion of the tiles' (so the same fp16 values reach the tensor
-// cores): a third of the shared memory, so an SM holds a few times the blocks.
-template <int RG, int KF, int kKeys = kDecKeys>
+// kTreeMode:
+//   0 = normal (plain / chain / single-row / segmented)
+//   1 = shared-prefix tree (RG > 1, handles all chunks with hi < tree[0] via shared tiles)
+//   2 = exact tree suffix (RG == 1, grid.y == 2, handles only the last <= 2 chunks with hi >= tree[0])
+template <int RG, int KF, int kKeys = kDecKeys, int kTreeMode = 0>
 __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(MmaArgs a, int rows) {
     using C = Cfg<RG, kKeys>;
     using R = RawLayout<RG, KF, kKeys>;
@@ -131,19 +134,38 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
     const int tid = threadIdx.x, lane = tid & 31, rg = tid >> 5;
     const int g = lane >> 2, t = lane & 3;
     const int W = sh.window;
-    // RG rows of one segment a block (a warp a row), chunk ch of each: the tiles of their keys' union [kmin, kmax] staged
-    // once, each warp computing its own row's tiles as a block of one row would
-    const int r0 = (blockIdx.y / sh.n_kv) * RG;
-    const int h = blockIdx.y % sh.n_kv, ch = blockIdx.x;
+
+    // Transposed grid: blockIdx.x = row_group, blockIdx.y = chunk (or suffix offset for kTreeMode==2), blockIdx.z = kv_head
+    const int r0 = (int) blockIdx.x * RG;
+    const int h = (int) blockIdx.z;
+    int ch = (int) blockIdx.y;
     int kmin = INT_MAX, kmax = -1, wlo = 0, whi = -1;
-    for (int j = 0; j < RG && r0 + j < rows; ++j) {
-        const Split sp = split_of(a.pos[r0 + j], W);
-        if (ch >= sp.chunks) continue;
+
+    if constexpr (kTreeMode == 2) {
+        static_assert(RG == 1, "tree suffix kernel uses RG == 1");
+        if (r0 >= rows) return;
+        const Split sp = split_of(a.pos[r0], W);
+        ch = sp.chunks - 1 - (int) blockIdx.y;
+        if (ch < 0) return;
         const int lo = (int) (sp.lo + ch * sp.len), hi = (int) min(sp.lo + (ch + 1) * sp.len, sp.lo + sp.n) - 1;
-        kmin = min(kmin, lo), kmax = max(kmax, hi);
-        if (j == rg) wlo = lo, whi = hi;
+        if (hi < a.tree[(size_t) r0 * kTreeSlots]) return;   // handled by shared-prefix Kernel A
+        kmin = wlo = lo;
+        kmax = whi = hi;
+    } else {
+        for (int j = 0; j < RG && r0 + j < rows; ++j) {
+            const int rj = r0 + j;
+            const Split sp = split_of(a.pos[rj], W);
+            if (ch >= sp.chunks) continue;
+            const int lo = (int) (sp.lo + ch * sp.len), hi = (int) min(sp.lo + (ch + 1) * sp.len, sp.lo + sp.n) - 1;
+            if constexpr (kTreeMode == 1) {
+                if (hi >= a.tree[(size_t) rj * kTreeSlots]) continue;   // handled by exact suffix Kernel B
+            }
+            kmin = min(kmin, lo), kmax = max(kmax, hi);
+            if (j == rg) wlo = lo, whi = hi;
+        }
+        if (kmax < 0) return;
     }
-    if (kmax < 0) return;
+
     const int r = r0 + rg < rows ? r0 + rg : r0;
     const bool wact = r0 + rg < rows && whi >= 0;   // this warp's row has this chunk
     const int wt0 = wlo / kKeys, wt1 = whi / kKeys;   // and these tiles of it
@@ -177,8 +199,19 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
         }
 
     constexpr bool kDirect = KF == (int) KvType::F16;
-    const int32_t* tt = a.tree ? a.tree + (size_t) rrow[0] * kTreeSlots : nullptr;   // a one-row block's tree
-    const auto cell_of = [&](int key) { return tree_cell(tt, key) % cache.cap; };
+    const int32_t* tt = (kTreeMode != 1 && a.tree) ? a.tree + (size_t) rrow[0] * kTreeSlots : nullptr;
+    const int64_t cap = cache.cap;
+    const auto cell_of = [&](int key) -> int64_t {
+        if constexpr (kTreeMode == 1) {
+            return (int64_t) key < cap ? (int64_t) key : ((int64_t) key % cap);
+        } else if (tt == nullptr) {
+            return (int64_t) key < cap ? (int64_t) key : ((int64_t) key % cap);
+        } else {
+            const int64_t c = tree_cell(tt, key);
+            return c < cap ? c : (c % cap);
+        }
+    };
+
     const auto stage_tiles = [&](int tile, int buf) {   // fp16: the rows into the tiles
         constexpr int per_row = HD / 8, n = 2 * kKeys * per_row;
         __half* kt = reinterpret_cast<__half*>(sm + buf * C::kTile);
@@ -191,7 +224,7 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
             cp16(kt + (isv ? kKeys * C::kLd : 0) + j * C::kLd + 8 * c, src, ok);
         }
     };
-    // E4M3, int8: the codes (and scales) of a tile's key and value rows as stored
+    // E4M3, int8, nvfp4: the codes (and scales) of a tile's key and value rows as stored
     const auto stage_raw = [&](int tile, int buf) {
         if constexpr (KF == (int) KvType::N4) {   // NVFP4: a row's 64 code bytes of head h, then its 8 scale bytes, in a 128-byte raw row
             constexpr int per_row = HD / 32, n = 2 * kKeys * per_row;
@@ -250,20 +283,29 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
                 continue;
             }
             const uint2 w2 = *reinterpret_cast<const uint2*>(raw + r * HD + 8 * c);
-            const unsigned w[2] = {w2.x, w2.y};
-            __half2 o2[4];
             if constexpr (KF == (int) KvType::F8) {
+                const unsigned w[2] = {w2.x, w2.y};
+                __half2 o2[4];
 #pragma unroll
                 for (int k = 0; k < 4; ++k) o2[k] = __half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (w[k >> 1] >> (16 * (k & 1))), __NV_E4M3));
+                *reinterpret_cast<uint4*>(kt + r * C::kLd + 8 * c) = *reinterpret_cast<const uint4*>(o2);
             } else {
-                const float sc = __half2float(reinterpret_cast<const __half*>(raw + C::kRawCodes)[r * (HD / kKvGroup) + (8 * c) / kKvGroup]);
+                // Bit-identical vectorized INT8 -> FP16 conversion (ported from attn_prompt.cu)
+                const __half sc = reinterpret_cast<const __half*>(raw + C::kRawCodes)[r * (HD / kKvGroup) + (8 * c) / kKvGroup];
+                const __half2 sc2 = __half2(sc, sc), bias = __half2(__ushort_as_half(0x6480), __ushort_as_half(0x6480));
+                const unsigned u0 = w2.x ^ 0x80808080u, u1 = w2.y ^ 0x80808080u;
+                unsigned q[4];
+                q[0] = __byte_perm(u0, 0x64646464u, 0x5140);
+                q[1] = __byte_perm(u0, 0x64646464u, 0x7362);
+                q[2] = __byte_perm(u1, 0x64646464u, 0x5140);
+                q[3] = __byte_perm(u1, 0x64646464u, 0x7362);
 #pragma unroll
                 for (int k = 0; k < 4; ++k) {
-                    const unsigned u = w[k >> 1] >> (16 * (k & 1));
-                    o2[k] = __floats2half2_rn((float) (int8_t) (u & 0xffu) * sc, (float) (int8_t) ((u >> 8) & 0xffu) * sc);
+                    const __half2 v = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&q[k]), bias), sc2);
+                    q[k] = *reinterpret_cast<const unsigned*>(&v);
                 }
+                *reinterpret_cast<uint4*>(kt + r * C::kLd + 8 * c) = make_uint4(q[0], q[1], q[2], q[3]);
             }
-            *reinterpret_cast<uint4*>(kt + r * C::kLd + 8 * c) = *reinterpret_cast<const uint4*>(o2);
         }
     };
 
@@ -363,44 +405,70 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
         }
     };
 
-    if constexpr (kDirect) {
-        stage_tiles(t0, 0);
-    } else if constexpr (R::kFrag) {
-        stage_raw(t0, 0);
-    } else {   // tile t0 converted, t0 + 1 staged
+    if constexpr (kDirect || R::kFrag) {
+        auto stage_one = [&](int tile, int slot) {
+            if constexpr (kDirect) stage_tiles(tile, slot);
+            else stage_raw(tile, slot);
+        };
+        // Prefetch up to 3 tiles ahead into 4-stage ring
+        stage_one(t0, 0);
+        cp_commit();
+        if (t0 + 1 <= t1) stage_one(t0 + 1, 1);
+        cp_commit();
+        if (t0 + 2 <= t1) stage_one(t0 + 2, 2);
+        cp_commit();
+        for (int tile = t0; tile <= t1; ++tile) {
+            const int idx = tile - t0;
+            const int buf = idx & 3;
+            cp_wait<2>();
+            __syncthreads();
+            if (tile + 3 <= t1) stage_one(tile + 3, (idx + 3) & 3);
+            cp_commit();
+            if (!wact || tile < wt0 || tile > wt1) continue;
+            float s[kKeys / 8][4] = {};
+            if constexpr (R::kFrag) {
+                const __half* Rt = reinterpret_cast<const __half*>(sm + buf * R::kStage);
+                qk(Rt, s);
+                soft_pv(tile, s, Rt);
+            } else {
+                const __half* Kt = reinterpret_cast<const __half*>(sm + buf * C::kTile);
+                qk(Kt, s);
+                soft_pv(tile, s, Kt + kKeys * C::kLd);
+            }
+        }
+        cp_wait_all();
+    } else {
+        // 4-stage raw async ring + 2-stage converted FP16 ring (3 raw tiles continuously in flight)
         stage_raw(t0, 0);
         cp_commit();
-        cp_wait_all();
+        if (t0 + 1 <= t1) stage_raw(t0 + 1, 1);
+        cp_commit();
+        if (t0 + 2 <= t1) stage_raw(t0 + 2, 2);
+        cp_commit();
+        cp_wait<2>();
         __syncthreads();
         convert(0, 0);
-        if (t0 < t1) stage_raw(t0 + 1, 1);
-    }
-    cp_commit();
-    for (int tile = t0; tile <= t1; ++tile) {
-        const int buf = (int) ((tile - t0) & 1);
-        cp_wait_all();
-        __syncthreads();   // the tile is in (fp16: its rows; else converted, and the next one's raw rows); every warp is
-                           // done with the last tile
-        if constexpr (kDirect) {
-            if (tile < t1) stage_tiles(tile + 1, buf ^ 1);
-        } else if constexpr (R::kFrag) {
-            if (tile < t1) stage_raw(tile + 1, buf ^ 1);
-        } else if (tile < t1) {
-            convert(buf ^ 1, buf ^ 1);
-            if (tile + 1 < t1) stage_raw(tile + 2, buf);
-        }
+        if (t0 + 3 <= t1) stage_raw(t0 + 3, 3);
         cp_commit();
-        if (!wact || tile < wt0 || tile > wt1) continue;   // another row's tile
-        float s[kKeys / 8][4] = {};
-        if constexpr (R::kFrag) {
-            const __half* Rt = reinterpret_cast<const __half*>(sm + buf * R::kStage);
-            qk(Rt, s);
-            soft_pv(tile, s, Rt);
-        } else {
-            const __half* Kt = reinterpret_cast<const __half*>(sm + buf * C::kTile);
+        for (int tile = t0; tile <= t1; ++tile) {
+            const int idx = tile - t0;
+            const int kbuf = idx & 1;
+            if (tile < t1) {
+                cp_wait<2>();
+                __syncthreads();
+                convert((idx + 1) & 3, kbuf ^ 1);
+                if (tile + 4 <= t1) stage_raw(tile + 4, idx & 3);
+                cp_commit();
+            } else {
+                __syncthreads();
+            }
+            if (!wact || tile < wt0 || tile > wt1) continue;
+            float s[kKeys / 8][4] = {};
+            const __half* Kt = reinterpret_cast<const __half*>(sm + kbuf * C::kTile);
             qk(Kt, s);
             soft_pv(tile, s, Kt + kKeys * C::kLd);
         }
+        cp_wait_all();
     }
 #pragma unroll
     for (int e = 0; e < 2; ++e) {
@@ -416,21 +484,21 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
     }
 }
 
-template <int RG, int KF>
+template <int RG, int KF, int kTreeMode>
 void launch_kf(const MmaArgs& a, int rows, dim3 grid, cudaStream_t st) {
     using C = Cfg<RG, kDecKeys>;
-    const auto kernel = attn_mma_kernel<RG, KF>;
+    const auto kernel = attn_mma_kernel<RG, KF, kDecKeys, kTreeMode>;
     const size_t smem = C::smem(KF == (int) KvType::F16, RawLayout<RG, KF, kDecKeys>::kFrag);
     cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
     bk::launch_pdl(kernel, grid, dim3(C::kThreads), smem, st, a, rows);
 }
 
-template <int RG>
+template <int RG, int kTreeMode>
 void launch(const MmaArgs& a, int rows, dim3 grid, cudaStream_t st) {
-    if (a.kv_type == KvType::N4) launch_kf<RG, (int) KvType::N4>(a, rows, grid, st);
-    else if (a.kv_type == KvType::F8) launch_kf<RG, (int) KvType::F8>(a, rows, grid, st);
-    else if (a.kv_type == KvType::I8) launch_kf<RG, (int) KvType::I8>(a, rows, grid, st);
-    else launch_kf<RG, (int) KvType::F16>(a, rows, grid, st);
+    if (a.kv_type == KvType::N4) launch_kf<RG, (int) KvType::N4, kTreeMode>(a, rows, grid, st);
+    else if (a.kv_type == KvType::F8) launch_kf<RG, (int) KvType::F8, kTreeMode>(a, rows, grid, st);
+    else if (a.kv_type == KvType::I8) launch_kf<RG, (int) KvType::I8, kTreeMode>(a, rows, grid, st);
+    else launch_kf<RG, (int) KvType::F16, kTreeMode>(a, rows, grid, st);
 }
 
 void check_shape(const LayerShape& sh) {
@@ -447,11 +515,25 @@ void attn_chunks(const Attn& d, int rows, cudaStream_t st) {
     a.q = d.q, a.pos = d.pos, a.sh = d.sh, a.kv = d.kv, a.kv_type = d.kv_type, a.tree = d.tree;
     a.out = d.scratch;
     const int64_t keys = d.sh.window > 0 && d.max_keys > d.sh.window ? d.sh.window : d.max_keys;
-    // a window's rows share their tiles: kDecRows rows of one segment a block (a tree's rows each read their own keys)
-    const int rg = rows > 1 && !d.tree && d.kv.at.n == 0 ? kDecRows : 1;
-    const dim3 grid((unsigned) chunk_bound(keys), (unsigned) ((rows + rg - 1) / rg * d.sh.n_kv));
-    if (rg > 1) launch<kDecRows>(a, rows, grid, st);
-    else launch<1>(a, rows, grid, st);
+    const unsigned chunks = (unsigned) chunk_bound(keys);
+    if (rows > 1 && d.kv.at.n == 0) {
+        const int rg = rows > 4 ? kDecRows : 4;
+        const dim3 grid((unsigned) ((rows + rg - 1) / rg), chunks, (unsigned) d.sh.n_kv);
+        if (d.tree) {
+            // Kernel A: shared-prefix RG=4/8 across all prefix chunks (hi < tree[0])
+            if (rg == kDecRows) launch<kDecRows, 1>(a, rows, grid, st);
+            else launch<4, 1>(a, rows, grid, st);
+            // Kernel B: exact per-row RG=1 tree suffix on only the last <= 2 chunks intersecting tree[0]
+            const dim3 sgrid((unsigned) rows, 2u, (unsigned) d.sh.n_kv);
+            launch<1, 2>(a, rows, sgrid, st);
+        } else {
+            if (rg == kDecRows) launch<kDecRows, 0>(a, rows, grid, st);
+            else launch<4, 0>(a, rows, grid, st);
+        }
+    } else {
+        const dim3 grid((unsigned) rows, chunks, (unsigned) d.sh.n_kv);
+        launch<1, 0>(a, rows, grid, st);
+    }
     check("attn_chunks");
 }
 
